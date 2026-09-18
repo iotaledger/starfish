@@ -14,7 +14,7 @@ use crate::{
     bls_service::BlsServiceMessage,
     consensus::{CommitMetastate, linearizer::CommittedSubDag},
     core::Core,
-    dag_state::{DagState, DataSource},
+    dag_state::{ConsensusProtocol, DagState, DataSource},
     data::Data,
     metrics::Metrics,
     runtime::timestamp_utc,
@@ -32,6 +32,7 @@ pub enum BlockCreationReason {
     NewHeaders,
     TransactionData,
     CertificateEvent,
+    QuorumCatchUp,
     ForceTimeout,
     RelaxedTimeout,
     PostCommit,
@@ -44,6 +45,7 @@ impl BlockCreationReason {
             Self::NewHeaders => "new_headers",
             Self::TransactionData => "transaction_data",
             Self::CertificateEvent => "certificate_event",
+            Self::QuorumCatchUp => "quorum_catch_up",
             Self::ForceTimeout => "force_timeout",
             Self::RelaxedTimeout => "relaxed_timeout",
             Self::PostCommit => "post_commit",
@@ -291,15 +293,42 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
         if !self.core.committee().is_quorum(self.subscriber_stake) {
             return false;
         }
-        let target_round = self.core.next_block_round();
-        let effective_reason = if self.forced_block_rounds.contains(&target_round) {
-            BlockCreationReason::ForceTimeout
-        } else if !self.core.ready_new_block(&self.connected_authorities) {
-            return false;
-        } else {
-            reason
-        };
-        self.create_new_block(effective_reason)
+        let supports_c3 = matches!(
+            self.core.dag_state().consensus_protocol,
+            ConsensusProtocol::Mysticeti | ConsensusProtocol::Starfish
+        );
+        let mut created_any = false;
+        loop {
+            let target_round = self.core.next_block_round();
+            // C3: a quorum has already proposed at our next own round.
+            // The frontier check avoids scanning blocks in the common case.
+            let c3 = supports_c3
+                && target_round < self.core.dag_state().proposal_round()
+                && self
+                    .core
+                    .dag_state()
+                    .has_block_quorum_at_round(target_round, self.core.committee());
+            let effective_reason = if self.forced_block_rounds.contains(&target_round) {
+                BlockCreationReason::ForceTimeout
+            } else if c3 {
+                BlockCreationReason::QuorumCatchUp
+            } else if self.core.ready_new_block(&self.connected_authorities) {
+                reason
+            } else {
+                break;
+            };
+            if !self.create_new_block(effective_reason) {
+                break;
+            }
+            created_any = true;
+            // Fill consecutive C3 rounds, then allow one normal proposal at
+            // the frontier. Do not keep proposing from our own blocks alone.
+            if !c3 {
+                break;
+            }
+            self.maybe_update_proposal_wait();
+        }
+        created_any
     }
 
     fn create_new_block(&mut self, reason: BlockCreationReason) -> bool {
@@ -454,6 +483,8 @@ impl SyncerSignals for bool {
 
 #[cfg(test)]
 mod tests {
+    mod pacemaker;
+
     use prometheus::Registry;
     use tempfile::TempDir;
 
@@ -723,34 +754,56 @@ mod tests {
     }
 
     #[test]
-    fn normal_block_creation_uses_next_missing_round() {
+    fn quorum_catch_up_fills_each_missing_round() {
         let mut syncer = open_test_syncer_with_future_rounds();
 
         assert!(syncer.try_new_block(BlockCreationReason::NewBlocks));
-        assert_eq!(syncer.core.last_proposed(), 1);
+        assert_eq!(syncer.core.last_proposed(), 3);
+        for round in 1..=3 {
+            let blocks = syncer
+                .core
+                .dag_state()
+                .get_blocks_at_authority_round(0, round);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].block_references()[0].round, round - 1);
+        }
+        assert!(!syncer.try_new_block(BlockCreationReason::NewBlocks));
     }
 
     #[test]
     fn timeout_rounds_stay_pinned_until_their_turn() {
         let mut syncer = open_test_syncer_with_future_rounds();
 
-        assert!(syncer.force_new_block(2));
-        assert_eq!(syncer.core.last_proposed(), 1);
-        assert!(syncer.forced_block_rounds.contains(&2));
+        assert!(syncer.force_new_block(4));
+        assert_eq!(syncer.core.last_proposed(), 3);
+        assert!(syncer.forced_block_rounds.contains(&4));
 
-        assert!(syncer.try_new_block(BlockCreationReason::NewBlocks));
-        assert_eq!(syncer.core.last_proposed(), 2);
-        assert!(!syncer.forced_block_rounds.contains(&2));
+        let parents = syncer
+            .core
+            .dag_state()
+            .get_blocks_by_round(2)
+            .iter()
+            .map(|block| *block.reference())
+            .collect::<Vec<_>>();
+        let signers = Signer::new_for_test(4);
+        syncer.add_blocks(
+            (1..=3)
+                .map(|author| {
+                    (
+                        make_mysticeti_block(&signers, author, 3, parents.clone()),
+                        None,
+                    )
+                })
+                .collect(),
+            DataSource::BlockBundleStreaming,
+        );
+        assert_eq!(syncer.core.last_proposed(), 4);
+        assert!(!syncer.forced_block_rounds.contains(&4));
     }
 
     #[test]
     fn local_block_creation_signals_round_advance() {
         let mut syncer = open_test_syncer_where_local_block_advances_round();
-
-        assert!(syncer.try_new_block(BlockCreationReason::NewBlocks));
-        assert!(syncer.try_new_block(BlockCreationReason::NewBlocks));
-        assert_eq!(syncer.core.last_proposed(), 2);
-        assert!(syncer.signals.proposal_round_advances.is_empty());
 
         assert!(syncer.try_new_block(BlockCreationReason::NewBlocks));
         assert_eq!(syncer.core.last_proposed(), 3);
@@ -759,6 +812,5 @@ mod tests {
         assert_eq!(syncer.signals.new_block_ready_count, 3);
     }
 
-    // Bluestreak-specific behavior is tested in core; Syncer stays
-    // protocol-agnostic.
+    // Bluestreak-specific readiness is tested in core.
 }
