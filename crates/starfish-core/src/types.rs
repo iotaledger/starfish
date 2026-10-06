@@ -2023,6 +2023,12 @@ impl AuthoritySet {
         self.0[word] & (1u64 << bit) != 0
     }
 
+    /// Authorities present in both sets.
+    #[inline]
+    pub fn intersection(&self, other: &Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|&w| w == 0)

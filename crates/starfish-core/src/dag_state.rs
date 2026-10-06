@@ -212,6 +212,20 @@ impl ConsensusProtocol {
         )
     }
 
+    /// StarfishSpeed leader blocks defer the pending acknowledgments that too
+    /// little voter weight is expected to hold, predicted from how soon
+    /// voters acknowledge each author (see `AcknowledgmentStats`).
+    pub fn uses_acknowledgment_stats(self) -> bool {
+        matches!(self, ConsensusProtocol::StarfishSpeed)
+    }
+
+    /// SparseStarfishSpeed leader blocks drop the acknowledgments of authors
+    /// that voters blamed over recent leader rounds. Its non-leader blocks
+    /// carry no acknowledgments, so there is nothing to predict from.
+    pub fn uses_strong_blame_acknowledgment_filter(self) -> bool {
+        matches!(self, ConsensusProtocol::SparseStarfishSpeed)
+    }
+
     /// Protocols using BLS aggregate signatures (voted leader, round certs,
     /// DAC aggregation, pre-computed sigs).
     pub fn uses_bls(self) -> bool {
@@ -1843,8 +1857,17 @@ impl DagState {
         true
     }
 
+    /// Whether strong-vote protocols adapt their leader blocks'
+    /// acknowledgments (`enable_strong_vote_adaptive_acknowledgments`).
+    pub fn strong_vote_adaptive_acknowledgments(&self) -> bool {
+        self.strong_vote_adaptive_acknowledgments
+    }
+
     pub fn strong_vote_excluded_ack_authorities(&self) -> AuthoritySet {
-        if !self.consensus_protocol.uses_strong_vote() || !self.strong_vote_adaptive_acknowledgments
+        if !self
+            .consensus_protocol
+            .uses_strong_blame_acknowledgment_filter()
+            || !self.strong_vote_adaptive_acknowledgments
         {
             return AuthoritySet::default();
         }
@@ -3160,7 +3183,10 @@ impl DagStateInner {
     }
 
     fn update_strong_vote_leader_hints(&mut self, block: &VerifiedBlock) {
-        if !self.consensus_protocol.uses_strong_vote() || !self.strong_vote_adaptive_acknowledgments
+        if !self
+            .consensus_protocol
+            .uses_strong_blame_acknowledgment_filter()
+            || !self.strong_vote_adaptive_acknowledgments
         {
             return;
         }
@@ -3971,7 +3997,7 @@ mod tests {
 
     #[test]
     fn strong_vote_adaptive_acknowledgments_only_uses_local_leader_history() {
-        let dag_state = open_test_dag_state_for_with_feature("starfish-speed", 0, true);
+        let dag_state = open_test_dag_state_for_with_feature("sparse-starfish-speed", 0, true);
         let own_leader_ref = BlockReference::new_test(0, 4);
         let other_leader_ref = BlockReference::new_test(1, 1);
 
@@ -3993,8 +4019,10 @@ mod tests {
     }
 
     #[test]
-    fn strong_vote_adaptive_acknowledgments_apply_to_sparse_starfish_speed() {
-        let dag_state = open_test_dag_state_for_with_feature("sparse-starfish-speed", 0, true);
+    fn strong_blame_acknowledgment_filter_skips_starfish_speed() {
+        // StarfishSpeed leaders choose acknowledgments from
+        // `AcknowledgmentStats` instead.
+        let dag_state = open_test_dag_state_for_with_feature("starfish-speed", 0, true);
         let own_leader_ref = BlockReference::new_test(0, 4);
 
         dag_state.insert_general_blocks(
@@ -4005,13 +4033,12 @@ mod tests {
             DataSource::BlockBundleStreaming,
         );
 
-        let excluded = dag_state.strong_vote_excluded_ack_authorities();
-        assert!(excluded.contains(1));
+        assert!(dag_state.strong_vote_excluded_ack_authorities().is_empty());
     }
 
     #[test]
     fn strong_vote_adaptive_acknowledgments_keeps_only_recent_local_leader_rounds() {
-        let dag_state = open_test_dag_state_for_with_feature("starfish-speed", 0, true);
+        let dag_state = open_test_dag_state_for_with_feature("sparse-starfish-speed", 0, true);
         let leader_rounds = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44];
         let mut blocks = Vec::new();
         for leader_round in leader_rounds {
@@ -4037,7 +4064,7 @@ mod tests {
 
     #[test]
     fn strong_vote_adaptive_acknowledgments_can_be_disabled() {
-        let dag_state = open_test_dag_state_for_with_feature("starfish-speed", 0, false);
+        let dag_state = open_test_dag_state_for_with_feature("sparse-starfish-speed", 0, false);
         let own_leader_ref = BlockReference::new_test(0, 4);
         dag_state.insert_general_block(
             make_starfish_speed_vote_block(1, 5, own_leader_ref, AuthoritySet::singleton(1)),

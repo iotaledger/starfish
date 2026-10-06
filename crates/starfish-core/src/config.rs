@@ -61,6 +61,9 @@ pub struct NodeParameters {
     pub block_authentication: BlockAuthenticationScheme,
     #[serde(default = "node_defaults::default_causal_push_shard_round_lag")]
     pub causal_push_shard_round_lag: RoundNumber,
+    /// Strong-vote leader blocks adapt which acknowledgments they carry.
+    /// StarfishSpeed defers those that too little voter weight is predicted
+    /// to hold; SparseStarfishSpeed drops those of recently blamed authors.
     #[serde(
         default = "node_defaults::default_enable_strong_vote_adaptive_acknowledgments",
         alias = "enable_starfish_speed_adaptive_acknowledgments",

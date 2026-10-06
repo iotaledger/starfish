@@ -10,6 +10,7 @@ use reed_solomon_simd::ReedSolomonEncoder;
 use tokio::sync::mpsc;
 
 use crate::{
+    acknowledgment_stats::AcknowledgmentStats,
     block_authentication::{BlockSigner, BlockSigningKey},
     block_handler::BlockHandler,
     block_manager::BlockManager,
@@ -70,6 +71,10 @@ pub struct Core<H: BlockHandler> {
     recovered_committed_leaders_count: Option<usize>,
     committer: UniversalCommitter,
     pub(crate) encoder: Encoder,
+    /// How soon voters acknowledge blocks; chooses which acknowledgments our
+    /// StarfishSpeed leader blocks carry. `None` for other protocols or with
+    /// adaptive acknowledgments disabled.
+    acknowledgment_stats: Option<AcknowledgmentStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +190,10 @@ impl<H: BlockHandler> Core<H> {
                 })
         });
 
+        let acknowledgment_stats = (dag_state.consensus_protocol.uses_acknowledgment_stats()
+            && dag_state.strong_vote_adaptive_acknowledgments())
+        .then(|| AcknowledgmentStats::new(authority, committee.len()));
+
         let this = Self {
             block_manager,
             store,
@@ -205,6 +214,7 @@ impl<H: BlockHandler> Core<H> {
             recovered_committed_leaders_count: Some(committed_leaders_count),
             committer,
             encoder,
+            acknowledgment_stats,
         };
 
         if !unprocessed_blocks.is_empty() {
@@ -315,6 +325,7 @@ impl<H: BlockHandler> Core<H> {
                 self.sign_and_enqueue_dac(block.reference());
             }
         }
+        self.record_acknowledgment_stats(&processed);
         tracing::debug!("Pending after adding blocks: {:?}", self.pending);
         self.run_block_handler();
         self.update_pending_metrics();
@@ -353,6 +364,7 @@ impl<H: BlockHandler> Core<H> {
             self.attach_pending_transaction_data(block);
             processed_refs.push(*block.reference());
         }
+        self.record_acknowledgment_stats(&processed);
         self.run_block_handler();
         self.update_pending_metrics();
         (success, missing_references, processed_refs, processed)
@@ -634,6 +646,11 @@ impl<H: BlockHandler> Core<H> {
             strong_vote_excluded_authors,
             acknowledgment_references,
         );
+        let acknowledgment_references = if is_current_leader {
+            self.defer_unheld_leader_acknowledgments(clock_round, acknowledgment_references)
+        } else {
+            acknowledgment_references
+        };
         let number_of_blocks_to_create = self.last_own_block.len();
         let authority_bounds = self.calculate_authority_bounds(number_of_blocks_to_create);
 
@@ -684,6 +701,9 @@ impl<H: BlockHandler> Core<H> {
                 first_block = Some(block_data.clone());
             }
             self.store_block(block_data, &authority_bounds, block_id);
+        }
+        if let Some(block) = &first_block {
+            self.record_acknowledgment_stats(std::slice::from_ref(block));
         }
 
         self.metrics
@@ -880,7 +900,10 @@ impl<H: BlockHandler> Core<H> {
     }
 
     fn strong_vote_excluded_ack_authors(&self, clock_round: RoundNumber) -> AuthoritySet {
-        if !self.dag_state.consensus_protocol.uses_strong_vote()
+        if !self
+            .dag_state
+            .consensus_protocol
+            .uses_strong_blame_acknowledgment_filter()
             || self.committee.elect_leader(clock_round) != self.authority
         {
             return AuthoritySet::default();
@@ -905,6 +928,52 @@ impl<H: BlockHandler> Core<H> {
             self.dag_state.requeue_pending_acknowledgment(to_requeue);
         }
         to_include
+    }
+
+    /// Leaves out of our leader block the acknowledgments that too little
+    /// voter weight is expected to hold by the voting round, and requeues
+    /// them for our next block. No-op unless acknowledgment statistics are
+    /// kept.
+    fn defer_unheld_leader_acknowledgments(
+        &self,
+        clock_round: RoundNumber,
+        acknowledgment_references: Vec<BlockReference>,
+    ) -> Vec<BlockReference> {
+        let Some(stats) = &self.acknowledgment_stats else {
+            return acknowledgment_references;
+        };
+        let deferred = stats.acknowledgments_to_defer(
+            &self.committee,
+            clock_round,
+            &acknowledgment_references,
+        );
+        if deferred.is_empty() {
+            return acknowledgment_references;
+        }
+        self.metrics
+            .adaptive_ack_acks_deferred
+            .inc_by(deferred.len() as u64);
+        self.dag_state
+            .requeue_pending_acknowledgment(deferred.iter().copied().collect());
+        acknowledgment_references
+            .into_iter()
+            .filter(|ack| !deferred.contains(ack))
+            .collect()
+    }
+
+    /// Feeds freshly accepted blocks, ours included, to the acknowledgment
+    /// statistics.
+    fn record_acknowledgment_stats(&mut self, blocks: &[Data<VerifiedBlock>]) {
+        let Some(stats) = &mut self.acknowledgment_stats else {
+            return;
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        stats.halve_if_due(self.dag_state.proposal_round());
+        for block in blocks {
+            stats.record_block(&self.committee, block);
+        }
     }
 
     fn build_block(
@@ -1545,7 +1614,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        block_authentication::BlockAuthenticationScheme,
+        block_authentication::{BlockAuthentication, BlockAuthenticationScheme},
         bls_certificate_aggregator::CertificateEvent,
         config::{DisseminationMode, NodePrivateConfig, StorageBackend},
         crypto::{self, BlsSigner, Signer},
@@ -1863,5 +1932,153 @@ mod tests {
         assert_eq!(refs[0], *own_round_1.reference());
         assert_eq!(refs[1], *voted_leader.reference());
         assert!(!refs.contains(&pending_equivocation));
+    }
+
+    fn open_strong_vote_core(
+        consensus: &str,
+        authority: AuthorityIndex,
+        committee: &Arc<Committee>,
+        adaptive_acknowledgments: bool,
+        dir: &TempDir,
+    ) -> Core<NoopBlockHandler> {
+        let registry = Registry::new();
+        let (metrics, _reporter) =
+            Metrics::new(&registry, Some(committee.as_ref()), Some(consensus), None);
+        let recovered = DagState::open(
+            authority,
+            dir.path(),
+            metrics.clone(),
+            committee.clone(),
+            "honest".to_string(),
+            consensus.to_string(),
+            BlockAuthenticationScheme::Ed25519,
+            &StorageBackend::Rocksdb,
+            adaptive_acknowledgments,
+            DisseminationMode::ProtocolDefault,
+        );
+        Core::open(
+            NoopBlockHandler,
+            authority,
+            committee.clone(),
+            NodePrivateConfig::new_for_tests(authority),
+            metrics,
+            recovered,
+            None,
+        )
+        .0
+    }
+
+    /// Round-1 block of `authority` referencing every genesis block.
+    fn make_round_1_block(
+        committee: &Committee,
+        authority: AuthorityIndex,
+        acknowledgments: Vec<BlockReference>,
+    ) -> Data<VerifiedBlock> {
+        let genesis = |author| *VerifiedBlock::new_genesis(author).reference();
+        let references = std::iter::once(authority)
+            .chain(
+                committee
+                    .authorities()
+                    .filter(|&author| author != authority),
+            )
+            .map(genesis)
+            .collect();
+        let mut block = VerifiedBlock::new(
+            authority,
+            1,
+            references,
+            acknowledgments,
+            0,
+            BlockAuthentication::None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        block.preserialize();
+        Data::new(block)
+    }
+
+    #[test]
+    fn starfish_speed_leader_defers_acknowledgments_voters_lack() {
+        for adaptive_acknowledgments in [false, true] {
+            let committee = Committee::new_for_benchmarks(4);
+            // Authority 1 leads round 1 and not round 2.
+            let leader = 1;
+            let author = 2;
+            let dir = TempDir::new().unwrap();
+            let mut core = open_strong_vote_core(
+                "starfish-speed",
+                leader,
+                &committee,
+                adaptive_acknowledgments,
+                &dir,
+            );
+
+            // Voters 0 and 3 receive the author's blocks 4 rounds late, so
+            // voting at round 2 they would lack its genesis block, which leaves
+            // only the leader and the author: below a quorum.
+            let lacked = *VerifiedBlock::new_genesis(author).reference();
+            core.dag_state.requeue_pending_acknowledgment(vec![lacked]);
+            if let Some(stats) = &mut core.acknowledgment_stats {
+                for voter in [0, 3] {
+                    stats.set_acknowledgment_depth(voter, author, 4);
+                }
+            }
+            let leader_block = core.try_new_block("test").unwrap();
+            assert_eq!(leader_block.round(), 1);
+            assert_eq!(
+                leader_block.acknowledgments().contains(&lacked),
+                !adaptive_acknowledgments
+            );
+
+            // The next block is not a leader block, so it acknowledges the
+            // deferred ref although the voters still lack it.
+            core.add_blocks(
+                [0, 2]
+                    .map(|authority| (make_round_1_block(&committee, authority, vec![]), None))
+                    .into(),
+                DataSource::BlockBundleStreaming,
+            );
+            let next_block = core.try_new_block("test").unwrap();
+            assert_eq!(next_block.round(), 2);
+            assert_eq!(
+                next_block.acknowledgments().contains(&lacked),
+                adaptive_acknowledgments
+            );
+            assert_eq!(
+                core.metrics.adaptive_ack_acks_deferred.get(),
+                u64::from(adaptive_acknowledgments)
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledgment_stats_kept_only_for_starfish_speed_when_enabled() {
+        for consensus in ["starfish-speed", "sparse-starfish-speed"] {
+            for adaptive_acknowledgments in [false, true] {
+                let committee = Committee::new_for_benchmarks(4);
+                let dir = TempDir::new().unwrap();
+                let mut core =
+                    open_strong_vote_core(consensus, 1, &committee, adaptive_acknowledgments, &dir);
+                // Voter 0 does not lead round 1 and acknowledges author 3.
+                let ack = *VerifiedBlock::new_genesis(3).reference();
+                core.add_blocks(
+                    vec![(make_round_1_block(&committee, 0, vec![ack]), None)],
+                    DataSource::BlockBundleStreaming,
+                );
+                let samples = core
+                    .acknowledgment_stats
+                    .as_ref()
+                    .map(|stats| stats.samples(0, 3));
+                let kept = consensus == "starfish-speed" && adaptive_acknowledgments;
+                assert_eq!(
+                    samples,
+                    kept.then_some(1),
+                    "{consensus}, adaptive acknowledgments {adaptive_acknowledgments}"
+                );
+            }
+        }
     }
 }

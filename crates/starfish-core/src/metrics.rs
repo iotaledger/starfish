@@ -57,6 +57,7 @@ pub struct Metrics {
 
     pub filtered_blocks_total: IntCounter,
     pub filtered_shards_total: IntCounter,
+    pub adaptive_ack_acks_deferred: IntCounter,
     pub processed_after_filtering_total: IntCounter,
     pub reconstructed_blocks_total: IntCounter,
     pub shard_reconstruction_jobs_total: IntCounter,
@@ -356,6 +357,12 @@ impl Metrics {
             filtered_shards_total: register_int_counter_with_registry!(
                 "filtered_shards_total",
                 "Total number of filtered standalone shards",
+                registry,
+            )
+            .unwrap(),
+            adaptive_ack_acks_deferred: register_int_counter_with_registry!(
+                "adaptive_ack_acks_deferred",
+                "Acknowledgments our StarfishSpeed leader blocks deferred to a later block",
                 registry,
             )
             .unwrap(),
