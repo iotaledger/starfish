@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     crypto::AsBytes,
     encoder::ShardEncoder,
-    types::{Encoder, Transaction},
+    types::{AuthoritySet, Encoder, Transaction},
 };
 
 const VALIDATORS: usize = 20;
@@ -275,6 +275,17 @@ fn make_block(
     round: RoundNumber,
     parents: Vec<BlockReference>,
 ) -> Data<VerifiedBlock> {
+    make_block_with_acknowledgments(committee, protocol, author, round, parents, Vec::new())
+}
+
+fn make_block_with_acknowledgments(
+    committee: &Committee,
+    protocol: ConsensusProtocol,
+    author: AuthorityIndex,
+    round: RoundNumber,
+    parents: Vec<BlockReference>,
+    acknowledgments: Vec<BlockReference>,
+) -> Data<VerifiedBlock> {
     let transactions = vec![BaseTransaction::Share(Transaction::new(vec![7; 64]))];
     let mut encoder = Encoder::new(2, 4, 2).unwrap();
     let encoded = protocol.supports_acknowledgments().then(|| {
@@ -290,7 +301,7 @@ fn make_block(
         round,
         parents,
         None,
-        Vec::new(),
+        acknowledgments,
         0,
         &signers[author as usize],
         None,
@@ -523,5 +534,56 @@ fn expired_soft_timeout_relaxes_the_rest_of_the_round() {
             DataSource::BlockBundleStreaming,
         );
         assert_eq!(node.core.last_proposed(), if expired { 3 } else { 2 });
+    }
+}
+
+/// Until the soft timeout expires, a strong-vote validator waits to hold the
+/// transactions of the previous-round leader and of every block it
+/// acknowledges, so its vote is strong; afterwards it proposes a blame.
+#[test]
+fn strong_vote_waits_for_leader_acknowledged_payloads_until_soft_timeout() {
+    for expired in [false, true] {
+        let committee = Committee::new_for_benchmarks(4);
+        let (mut node, _dir) = open_syncer(&committee, 0, "starfish-speed");
+        let protocol = node.core.dag_state().consensus_protocol;
+        assert!(node.try_new_block(BlockCreationReason::NewBlocks));
+        let parents = round_references(&node, 0);
+        let leader = committee.elect_leader(1);
+        let lacked = make_block(&committee, protocol, 3, 1, parents.clone());
+        let leader_block = make_block_with_acknowledgments(
+            &committee,
+            protocol,
+            leader,
+            1,
+            parents.clone(),
+            vec![*lacked.reference()],
+        );
+        // We hold the header of author 3's block but not its transactions.
+        node.add_headers(
+            vec![Data::new(lacked.as_header_only())],
+            DataSource::BlockBundleStreaming,
+        );
+        node.add_blocks(
+            vec![
+                (make_block(&committee, protocol, 2, 1, parents), None),
+                (leader_block, None),
+            ],
+            DataSource::BlockBundleStreaming,
+        );
+        assert_eq!(node.core.dag_state().proposal_round(), 2);
+        assert_eq!(node.core.last_proposed(), 1, "waits for the lacked payload");
+
+        let expected_vote = if expired {
+            assert!(node.try_new_block_relaxed(2));
+            AuthoritySet::singleton(3)
+        } else {
+            node.add_blocks(vec![(lacked, None)], DataSource::BlockBundleStreaming);
+            AuthoritySet::default()
+        };
+        assert_eq!(node.core.last_proposed(), 2);
+        assert_eq!(
+            node.core.last_own_block().strong_vote(),
+            Some(expected_vote)
+        );
     }
 }

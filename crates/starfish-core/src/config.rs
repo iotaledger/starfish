@@ -441,8 +441,10 @@ pub struct Parameters {
     #[serde(default)]
     pub leader_timeout: Option<Duration>,
     /// Strong-vote soft timeout: how long into a proposal round block creation
-    /// waits for a strong-vote quorum before relaxing to the base readiness
-    /// check for the rest of the round. Zero never waits.
+    /// waits for a strong-vote quorum for the leader two rounds back, and for
+    /// the transactions the previous-round leader carries or acknowledges,
+    /// before relaxing to the base readiness check for the rest of the round.
+    /// Zero never waits.
     #[serde(default = "param_defaults::default_soft_block_timeout")]
     pub soft_block_timeout: Duration,
     /// Stop the transaction generator after this much wall-clock time has

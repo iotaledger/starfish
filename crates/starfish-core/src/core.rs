@@ -1520,7 +1520,32 @@ impl<H: BlockHandler> Core<H> {
             relaxed,
             self.authority,
             &self.committee,
-        )
+        ) && (relaxed
+            || !self.dag_state.consensus_protocol.uses_strong_vote()
+            || self.holds_leader_payloads(leader_round, &leaders))
+    }
+
+    /// Whether we hold the transactions of every `leader_round` block of
+    /// `leaders` and of every block it acknowledges, so that our vote for it is
+    /// strong rather than a blame. Until the strong-vote soft timeout expires,
+    /// block creation waits for this.
+    fn holds_leader_payloads(&self, leader_round: RoundNumber, leaders: &[AuthorityIndex]) -> bool {
+        if leader_round == 0 {
+            return true;
+        }
+        leaders.iter().all(|&leader| {
+            self.dag_state
+                .get_blocks_at_authority_round(leader, leader_round)
+                .iter()
+                .all(|block| {
+                    let mut refs = block.acknowledgments();
+                    refs.push(*block.reference());
+                    self.dag_state
+                        .is_data_available_batch(&refs)
+                        .into_iter()
+                        .all(|available| available)
+                })
+        })
     }
 
     pub fn handle_committed_subdag(&mut self, committed: Vec<CommittedSubDag>, _any_decided: bool) {
