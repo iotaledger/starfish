@@ -627,8 +627,6 @@ impl<H: BlockHandler> Core<H> {
         if strong_vote_excluded_authors.contains(self.authority) {
             self.requeue_transactions(std::mem::take(&mut transactions));
         }
-        self.prepare_last_blocks();
-        let mut encoded_transactions = self.prepare_encoded_transactions(&transactions);
         let acknowledgment_references = if protocol.supports_acknowledgments() {
             // SparseStarfishSpeed: only the round-r leader drains the pending
             // queue. Non-leader blocks carry an empty ack list because their
@@ -647,10 +645,16 @@ impl<H: BlockHandler> Core<H> {
             acknowledgment_references,
         );
         let acknowledgment_references = if is_current_leader {
-            self.defer_unheld_leader_acknowledgments(clock_round, acknowledgment_references)
+            self.defer_unheld_leader_payload(
+                clock_round,
+                acknowledgment_references,
+                &mut transactions,
+            )
         } else {
             acknowledgment_references
         };
+        self.prepare_last_blocks();
+        let mut encoded_transactions = self.prepare_encoded_transactions(&transactions);
         let number_of_blocks_to_create = self.last_own_block.len();
         let authority_bounds = self.calculate_authority_bounds(number_of_blocks_to_create);
 
@@ -930,34 +934,40 @@ impl<H: BlockHandler> Core<H> {
         to_include
     }
 
-    /// Leaves out of our leader block the acknowledgments that too little
-    /// voter weight is expected to hold by the voting round, and requeues
-    /// them for our next block. No-op unless acknowledgment statistics are
-    /// kept.
-    fn defer_unheld_leader_acknowledgments(
-        &self,
+    /// Leaves out of our leader block the acknowledgments, and our own
+    /// `transactions`, that too little voter weight is expected to hold by the
+    /// voting round, and requeues them for our next block. No-op unless
+    /// acknowledgment statistics are kept.
+    fn defer_unheld_leader_payload(
+        &mut self,
         clock_round: RoundNumber,
         acknowledgment_references: Vec<BlockReference>,
+        transactions: &mut Vec<BaseTransaction>,
     ) -> Vec<BlockReference> {
         let Some(stats) = &self.acknowledgment_stats else {
             return acknowledgment_references;
         };
-        let deferred = stats.acknowledgments_to_defer(
+        let deferred = stats.to_defer(
             &self.committee,
             clock_round,
+            !transactions.is_empty(),
             &acknowledgment_references,
         );
-        if deferred.is_empty() {
+        if deferred.own_transactions {
+            self.metrics.adaptive_ack_own_transactions_deferred.inc();
+            self.requeue_transactions(mem::take(transactions));
+        }
+        if deferred.acknowledgments.is_empty() {
             return acknowledgment_references;
         }
         self.metrics
             .adaptive_ack_acks_deferred
-            .inc_by(deferred.len() as u64);
+            .inc_by(deferred.acknowledgments.len() as u64);
         self.dag_state
-            .requeue_pending_acknowledgment(deferred.iter().copied().collect());
+            .requeue_pending_acknowledgment(deferred.acknowledgments.iter().copied().collect());
         acknowledgment_references
             .into_iter()
-            .filter(|ack| !deferred.contains(ack))
+            .filter(|ack| !deferred.acknowledgments.contains(ack))
             .collect()
     }
 
@@ -1621,7 +1631,9 @@ mod tests {
         dag_state::{DagState, DataSource},
         data::Data,
         metrics::Metrics,
-        types::{AuthoritySet, BlockReference, BlsAggregateCertificate, VerifiedBlock},
+        types::{
+            AuthoritySet, BlockReference, BlsAggregateCertificate, Transaction, VerifiedBlock,
+        },
     };
 
     struct NoopBlockHandler;
@@ -1632,6 +1644,25 @@ mod tests {
         fn handle_blocks(&mut self, _require_response: bool) -> Vec<BaseTransaction> {
             Vec::new()
         }
+    }
+
+    /// Hands out one distinct transaction per call.
+    #[derive(Default)]
+    struct PayloadBlockHandler {
+        next: u32,
+    }
+
+    impl BlockHandler for PayloadBlockHandler {
+        fn handle_proposal(&mut self, _number_transactions: usize) {}
+
+        fn handle_blocks(&mut self, _require_response: bool) -> Vec<BaseTransaction> {
+            self.next += 1;
+            vec![payload_transaction(self.next)]
+        }
+    }
+
+    fn payload_transaction(n: u32) -> BaseTransaction {
+        BaseTransaction::Share(Transaction::new(n.to_le_bytes().to_vec()))
     }
 
     fn make_bluestreak_non_leader_round_1_block(
@@ -1934,13 +1965,14 @@ mod tests {
         assert!(!refs.contains(&pending_equivocation));
     }
 
-    fn open_strong_vote_core(
+    fn open_strong_vote_core<H: BlockHandler>(
+        block_handler: H,
         consensus: &str,
         authority: AuthorityIndex,
         committee: &Arc<Committee>,
         adaptive_acknowledgments: bool,
         dir: &TempDir,
-    ) -> Core<NoopBlockHandler> {
+    ) -> Core<H> {
         let registry = Registry::new();
         let (metrics, _reporter) =
             Metrics::new(&registry, Some(committee.as_ref()), Some(consensus), None);
@@ -1957,7 +1989,7 @@ mod tests {
             DisseminationMode::ProtocolDefault,
         );
         Core::open(
-            NoopBlockHandler,
+            block_handler,
             authority,
             committee.clone(),
             NodePrivateConfig::new_for_tests(authority),
@@ -2009,6 +2041,7 @@ mod tests {
             let author = 2;
             let dir = TempDir::new().unwrap();
             let mut core = open_strong_vote_core(
+                NoopBlockHandler,
                 "starfish-speed",
                 leader,
                 &committee,
@@ -2060,8 +2093,14 @@ mod tests {
             for adaptive_acknowledgments in [false, true] {
                 let committee = Committee::new_for_benchmarks(4);
                 let dir = TempDir::new().unwrap();
-                let mut core =
-                    open_strong_vote_core(consensus, 1, &committee, adaptive_acknowledgments, &dir);
+                let mut core = open_strong_vote_core(
+                    NoopBlockHandler,
+                    consensus,
+                    1,
+                    &committee,
+                    adaptive_acknowledgments,
+                    &dir,
+                );
                 // Voter 0 does not lead round 1 and acknowledges author 3.
                 let ack = *VerifiedBlock::new_genesis(3).reference();
                 core.add_blocks(
@@ -2079,6 +2118,61 @@ mod tests {
                     "{consensus}, adaptive acknowledgments {adaptive_acknowledgments}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn starfish_speed_leader_defers_own_transactions_voters_lack() {
+        for adaptive_acknowledgments in [false, true] {
+            let committee = Committee::new_for_benchmarks(4);
+            // Authority 1 leads round 1 and not round 2.
+            let leader = 1;
+            let dir = TempDir::new().unwrap();
+            let mut core = open_strong_vote_core(
+                PayloadBlockHandler::default(),
+                "starfish-speed",
+                leader,
+                &committee,
+                adaptive_acknowledgments,
+                &dir,
+            );
+            // Hand the leader its first transaction.
+            core.add_blocks(Vec::new(), DataSource::BlockBundleStreaming);
+
+            // Voters 0 and 3 receive our data 4 rounds late, so voting at
+            // round 2 they would lack our round-1 transactions.
+            if let Some(stats) = &mut core.acknowledgment_stats {
+                for voter in [0, 3] {
+                    stats.set_acknowledgment_depth(voter, leader, 4);
+                }
+            }
+            let leader_block = core.try_new_block("test").unwrap();
+            assert_eq!(leader_block.round(), 1);
+            assert_eq!(
+                leader_block.number_transactions(),
+                usize::from(!adaptive_acknowledgments)
+            );
+
+            // The next block is not a leader block, so it carries them.
+            core.add_blocks(
+                [0, 2]
+                    .map(|authority| (make_round_1_block(&committee, authority, vec![]), None))
+                    .into(),
+                DataSource::BlockBundleStreaming,
+            );
+            let next_block = core.try_new_block("test").unwrap();
+            assert_eq!(next_block.round(), 2);
+            assert_eq!(
+                next_block
+                    .transactions()
+                    .unwrap()
+                    .contains(&payload_transaction(1)),
+                adaptive_acknowledgments
+            );
+            assert_eq!(
+                core.metrics.adaptive_ack_own_transactions_deferred.get(),
+                u64::from(adaptive_acknowledgments)
+            );
         }
     }
 }

@@ -58,6 +58,7 @@ pub struct Metrics {
     pub filtered_blocks_total: IntCounter,
     pub filtered_shards_total: IntCounter,
     pub adaptive_ack_acks_deferred: IntCounter,
+    pub adaptive_ack_own_transactions_deferred: IntCounter,
     pub processed_after_filtering_total: IntCounter,
     pub reconstructed_blocks_total: IntCounter,
     pub shard_reconstruction_jobs_total: IntCounter,
@@ -363,6 +364,12 @@ impl Metrics {
             adaptive_ack_acks_deferred: register_int_counter_with_registry!(
                 "adaptive_ack_acks_deferred",
                 "Acknowledgments our StarfishSpeed leader blocks deferred to a later block",
+                registry,
+            )
+            .unwrap(),
+            adaptive_ack_own_transactions_deferred: register_int_counter_with_registry!(
+                "adaptive_ack_own_transactions_deferred",
+                "Our StarfishSpeed leader blocks that deferred their own transactions",
                 registry,
             )
             .unwrap(),

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which pending acknowledgments a StarfishSpeed leader block carries.
+//! Which pending acknowledgments, and whether its own transactions, a
+//! StarfishSpeed leader block carries.
 //!
 //! Our leader block at round `t` commits optimistically only if 2f+1
 //! certifying blocks at round `t + 2` each reference strong votes from 2f+1
@@ -11,13 +12,14 @@
 //! blocks reference it, which they do when its block reaches them within a
 //! round.
 //!
-//! So the leader block keeps an acknowledgment only while the voters expected
-//! to hold everything kept still weigh a quorum. A voter weighs its stake
-//! times how often our own blocks referenced its previous-round block, and is
-//! expected to hold a block if it acknowledged that author's recent blocks
-//! soon enough nearly every time. Both counts come from the blocks this node
-//! accepts. What is left out stays pending for our next block, which is not
-//! a leader block and acknowledges everything.
+//! So the leader block keeps its own transactions and each acknowledgment only
+//! while the voters expected to hold everything kept still weigh a quorum. A
+//! voter weighs its stake times how often our own blocks referenced its
+//! previous-round block, and is expected to hold a block if it acknowledged
+//! that author's recent blocks soon enough nearly every time; our own block
+//! counts as one more block of ours at depth 1. Both counts come from the
+//! blocks this node accepts. What is left out goes into our next block, which
+//! is not a leader block and carries everything.
 
 use std::collections::BTreeSet;
 
@@ -35,6 +37,15 @@ const ACK_STATS_HALVING_ROUNDS: RoundNumber = 400;
 const ACK_STATS_MIN_SAMPLES: u32 = 8;
 /// Share of samples, in percent, that must be on time.
 const ACK_STATS_ON_TIME_PERCENT: u32 = 95;
+
+/// What our leader block leaves out for our next block.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Deferred {
+    /// Pending acknowledgments left out; they stay pending.
+    pub(crate) acknowledgments: BTreeSet<BlockReference>,
+    /// Whether our own transactions are left out.
+    pub(crate) own_transactions: bool,
+}
 
 /// How soon each voter acknowledges each author's blocks, and how often our
 /// blocks reference each voter's block of the previous round.
@@ -158,15 +169,16 @@ impl AcknowledgmentStats {
         (weights, committee.quorum_threshold() * own_blocks)
     }
 
-    /// The `pending` acknowledgments our leader block at `clock_round` leaves
-    /// out: as few as possible, while the voters expected to hold everything
-    /// it keeps still weigh a quorum.
-    pub(crate) fn acknowledgments_to_defer(
+    /// What our leader block at `clock_round` leaves out of `pending` and,
+    /// if it has any, of its own transactions: as little as possible, while
+    /// the voters expected to hold everything it keeps still weigh a quorum.
+    pub(crate) fn to_defer(
         &self,
         committee: &Committee,
         clock_round: RoundNumber,
+        own_transactions: bool,
         pending: &[BlockReference],
-    ) -> BTreeSet<BlockReference> {
+    ) -> Deferred {
         let (weights, quorum) = self.voter_weights(committee);
         let weight_of = |voters: &AuthoritySet| -> u64 {
             voters.present().map(|voter| weights[voter as usize]).sum()
@@ -182,32 +194,43 @@ impl AcknowledgmentStats {
         };
         let mut voters = holders(&|_| true);
         let total = weight_of(&voters);
-        let mut deferred = BTreeSet::new();
+        let mut deferred = Deferred::default();
         // Each of our blocks references a quorum of the previous round, so
         // this fails only just after the counts are halved.
         if total < quorum {
             return deferred;
         }
-        let mut candidates: Vec<(u64, BlockReference, AuthoritySet)> = pending
+        // `None` stands for our own transactions: voters at `clock_round + 1`
+        // need them at depth 1.
+        let own = own_transactions.then(|| {
+            let holders = holders(&|voter| self.acknowledges_within(voter, self.own_authority, 1));
+            (total - weight_of(&holders), None, holders)
+        });
+        let mut candidates: Vec<(u64, Option<BlockReference>, AuthoritySet)> = pending
             .iter()
             .map(|ack| {
                 let depth = (clock_round + 1).saturating_sub(ack.round);
                 let holders = holders(&|voter| {
                     voter == ack.authority || self.acknowledges_within(voter, ack.authority, depth)
                 });
-                (total - weight_of(&holders), *ack, holders)
+                (total - weight_of(&holders), Some(*ack), holders)
             })
+            .chain(own)
             .collect();
-        // Refs that the least weight would lack are kept first. Ties go by
-        // digest, so no author is always the one left out.
-        candidates
-            .sort_unstable_by_key(|(lost, ack, _)| (*lost, ack.round, ack.digest, ack.authority));
+        // What the least weight would lack is kept first; among equals our own
+        // transactions, then refs by digest, so no author is always the one
+        // left out.
+        candidates.sort_unstable_by_key(|(lost, ack, _)| {
+            (*lost, ack.map(|ack| (ack.round, ack.digest, ack.authority)))
+        });
         for (_, ack, holders) in candidates {
             let kept = voters.intersection(&holders);
             if weight_of(&kept) >= quorum {
                 voters = kept;
+            } else if let Some(ack) = ack {
+                deferred.acknowledgments.insert(ack);
             } else {
-                deferred.insert(ack);
+                deferred.own_transactions = true;
             }
         }
         deferred
@@ -298,13 +321,16 @@ mod tests {
         )
     }
 
-    /// The refs our leader block at round 10 defers from `pending`.
+    /// The refs our leader block at round 10, without transactions of its
+    /// own, defers from `pending`.
     fn deferred_at_round_10(
         stats: &AcknowledgmentStats,
         committee: &Committee,
         pending: Vec<BlockReference>,
     ) -> BTreeSet<BlockReference> {
-        stats.acknowledgments_to_defer(committee, 10, &pending)
+        let deferred = stats.to_defer(committee, 10, false, &pending);
+        assert!(!deferred.own_transactions);
+        deferred.acknowledgments
     }
 
     #[test]
@@ -498,5 +524,44 @@ mod tests {
                 "voter stake {voter_stake}"
             );
         }
+    }
+
+    #[test]
+    fn leader_defers_own_transactions_voters_lack() {
+        let committee = committee();
+        let mut stats = AcknowledgmentStats::new(OWN, 4);
+        assert_eq!(
+            stats.to_defer(&committee, 10, true, &[]),
+            Deferred::default()
+        );
+
+        // Voters 1 and 2 get our data 4 rounds late, so voting at round 11
+        // they would lack our round-10 transactions.
+        stats.set_acknowledgment_depth(1, OWN, 4);
+        stats.set_acknowledgment_depth(2, OWN, 4);
+        let deferred = stats.to_defer(&committee, 10, true, &[block_ref(9, 3)]);
+        assert!(deferred.own_transactions);
+        assert!(deferred.acknowledgments.is_empty());
+        // Without transactions there is nothing of ours to leave out.
+        assert_eq!(
+            stats.to_defer(&committee, 10, false, &[block_ref(9, 3)]),
+            Deferred::default()
+        );
+    }
+
+    #[test]
+    fn leader_keeps_own_transactions_before_an_equally_lacked_ref() {
+        let committee = committee();
+        let mut stats = AcknowledgmentStats::new(OWN, 4);
+        // Each alone leaves 3 of 4 stake; both together leave 2.
+        stats.set_acknowledgment_depth(1, OWN, 4);
+        stats.set_acknowledgment_depth(2, 3, 4);
+        assert_eq!(
+            stats.to_defer(&committee, 10, true, &[block_ref(9, 3)]),
+            Deferred {
+                acknowledgments: BTreeSet::from([block_ref(9, 3)]),
+                own_transactions: false,
+            }
+        );
     }
 }
