@@ -58,6 +58,10 @@ pub struct Syncer<H: BlockHandler, S: SyncerSignals, C: CommitObserver> {
     forced_block_rounds: BTreeSet<RoundNumber>,
     proposal_wait_started_at: Option<Instant>,
     proposal_wait_round: Option<RoundNumber>,
+    /// Proposal round whose strong-vote soft timeout has expired. Until the
+    /// proposal round advances, our next block no longer waits for a
+    /// strong-vote quorum.
+    relaxed_proposal_round: Option<RoundNumber>,
     signals: S,
     commit_observer: C,
     pub(crate) connected_authorities: AHashSet<AuthorityIndex>,
@@ -108,6 +112,7 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
             forced_block_rounds: BTreeSet::new(),
             proposal_wait_started_at: None,
             proposal_wait_round: None,
+            relaxed_proposal_round: None,
             signals,
             commit_observer,
             connected_authorities: AHashSet::with_capacity(committee_size),
@@ -262,16 +267,16 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
         self.subscriber_stake = stake;
     }
 
-    /// Attempt block creation with relaxed readiness (skips the strong-vote
-    /// quorum requirement) for a specific proposal round. This acts only once
-    /// we are still in that round and have not yet proposed into it. Keyed
-    /// on the proposal round so dual-DAG protocols (where the proposal
-    /// round can lag the threshold clock) target the round they can
-    /// actually enter.
+    /// Expires the strong-vote soft timeout of `proposal_round`: from now
+    /// until the proposal round advances, block creation skips the
+    /// strong-vote quorum requirement. Attempts a block right away. Keyed on
+    /// the proposal round so dual-DAG protocols (where the proposal round can
+    /// lag the threshold clock) target the round they can actually enter.
     pub fn try_new_block_relaxed(&mut self, proposal_round: RoundNumber) -> bool {
         if self.core.dag_state().proposal_round() != proposal_round {
             return false;
         }
+        self.relaxed_proposal_round = Some(proposal_round);
         if self.core.last_proposed() >= proposal_round {
             return false;
         }
@@ -314,6 +319,12 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
                 BlockCreationReason::QuorumCatchUp
             } else if self.core.ready_new_block(&self.connected_authorities) {
                 reason
+            } else if self.relaxed_proposal_round == Some(self.core.dag_state().proposal_round())
+                && self
+                    .core
+                    .ready_new_block_relaxed(&self.connected_authorities)
+            {
+                BlockCreationReason::RelaxedTimeout
             } else {
                 break;
             };

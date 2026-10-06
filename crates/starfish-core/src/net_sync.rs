@@ -2047,10 +2047,11 @@ impl<H: BlockHandler + 'static, C: CommitObserver + 'static> NetworkSyncer<H, C>
 
     /// Strong-vote soft timeout (StarfishSpeed / SparseStarfishSpeed): once a
     /// proposal round can be entered but the strong-vote quorum has not formed,
-    /// fall back to the base Starfish readiness check and propose a blame
-    /// block. Armed on the proposal round so dual-DAG protocols (where the
-    /// proposal round can lag the threshold clock) fire for the round they
-    /// can actually enter.
+    /// fall back to the base Starfish readiness check for the rest of the
+    /// round, so a later trigger (e.g. the leader block arriving) proposes a
+    /// blame block too. A zero timeout never waits for strong votes. Armed on
+    /// the proposal round so dual-DAG protocols (where the proposal round can
+    /// lag the threshold clock) fire for the round they can actually enter.
     async fn soft_block_timeout_task(inner: Arc<NetworkSyncerInner<H, C>>) -> Option<()> {
         let soft_timeout = inner.soft_block_timeout;
         let mut armed_round = inner.dag_state.proposal_round();

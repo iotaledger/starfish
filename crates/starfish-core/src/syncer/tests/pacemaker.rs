@@ -468,3 +468,60 @@ fn c3_preserves_subscriber_quorum_gate() {
         assert_eq!(node.core.last_proposed(), 5);
     }
 }
+
+fn round_references(node: &TestSyncer, round: RoundNumber) -> Vec<BlockReference> {
+    node.core
+        .dag_state()
+        .get_blocks_by_round(round)
+        .iter()
+        .map(|b| *b.reference())
+        .collect()
+}
+
+/// Once the strong-vote soft timeout of a proposal round expires, the rest of
+/// the round uses relaxed readiness: a block arriving after the timeout's own
+/// attempt failed still triggers a proposal without a strong-vote quorum.
+#[test]
+fn expired_soft_timeout_relaxes_the_rest_of_the_round() {
+    for expired in [false, true] {
+        let committee = Committee::new_for_benchmarks(4);
+        let (mut node, _dir) = open_syncer(&committee, 0, "starfish-speed");
+        let protocol = node.core.dag_state().consensus_protocol;
+        let make =
+            |author, round, parents| make_block(&committee, protocol, author, round, parents);
+        assert!(node.try_new_block(BlockCreationReason::NewBlocks));
+        let parents = round_references(&node, 0);
+        node.add_blocks(
+            (1..=3)
+                .map(|a| (make(a, 1, parents.clone()), None))
+                .collect(),
+            DataSource::BlockBundleStreaming,
+        );
+        assert_eq!(node.core.last_proposed(), 2);
+
+        // Round 2 without its leader opens proposal round 3, but blocks from
+        // `make_block` carry no strong vote, so only our own round-2 block is
+        // one: no strong-vote quorum for the round-1 leader.
+        let parents = round_references(&node, 1);
+        let leader = committee.elect_leader(2);
+        node.add_blocks(
+            (1..=3)
+                .filter(|a| *a != leader)
+                .map(|a| (make(a, 2, parents.clone()), None))
+                .collect(),
+            DataSource::BlockBundleStreaming,
+        );
+        assert_eq!(node.core.dag_state().proposal_round(), 3);
+        assert_eq!(node.core.last_proposed(), 2);
+        if expired {
+            // The timeout's own attempt fails: the leader is missing.
+            assert!(!node.try_new_block_relaxed(3));
+        }
+
+        node.add_blocks(
+            vec![(make(leader, 2, parents), None)],
+            DataSource::BlockBundleStreaming,
+        );
+        assert_eq!(node.core.last_proposed(), if expired { 3 } else { 2 });
+    }
+}
