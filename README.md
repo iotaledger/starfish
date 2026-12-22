@@ -153,6 +153,13 @@ Like other consensus testbeds, this prototype focuses solely on
 consensus performance measurement without execution or ledger
 storage components.
 
+## Lean Proofs
+
+[lean-proofs/bluestreak](lean-proofs/bluestreak) contains machine-checked
+Lean 4 proofs of safety and liveness for the Bluestreak protocol as specified
+in the [paper](papers/bluestreak.pdf). They cover the protocol, not the Rust
+implementation.
+
 ## Requirements
 
 ### Dependencies
