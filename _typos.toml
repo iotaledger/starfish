@@ -1,2 +1,2 @@
 [files]
-extend-exclude = ["tidehunter/"]
+extend-exclude = ["tidehunter/", "*.lean"]
